@@ -28,6 +28,8 @@ When using PIA VPN with port forwarding enabled, the VPN client writes the forwa
 | `PORT_FILE` | `/app/port.dat` | Path to PIA port file (mounted from host) |
 | `LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `CHECK_INTERVAL` | `10` | How often, in seconds, to check that qBittorrent is reachable and listens on the port in the file (and set it again if not) |
+| `NETWORK_INTERFACE` | _(empty)_ | Keep qBittorrent bound to this network interface (for example `wg0`). qBittorrent saves the setting, so clear it in qBittorrent too if you stop using it. Empty leaves the setting alone |
+| `DHT_RECOVERY_SECONDS` | `0` | Bootstrap DHT again when it is enabled, the port file has a port, and qBittorrent has had no DHT nodes for this many seconds. The wait doubles after each try, up to an hour. `0` turns this off |
 
 ## Quick Start
 
