@@ -27,7 +27,7 @@ When using PIA VPN with port forwarding enabled, the VPN client writes the forwa
 | `QB_DISABLE_AUTH` | `false` | Set to `true` to disable authentication (for qBittorrent with localhost auth disabled) |
 | `PORT_FILE` | `/app/port.dat` | Path to PIA port file (mounted from host) |
 | `LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
-| `CHECK_INTERVAL` | `10` | Health check interval in seconds |
+| `CHECK_INTERVAL` | `10` | How often, in seconds, to check that qBittorrent is reachable and listens on the port in the file (and set it again if not) |
 
 ## Quick Start
 

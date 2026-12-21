@@ -160,6 +160,23 @@ class PortFileHandler(FileSystemEventHandler):
         except Exception as e:
             logger.error(f"Error reading port file: {e}")
 
+    def reconcile(self, current_port: Optional[int]):
+        """Set the port again if qBittorrent isn't listening on the one in the file.
+
+        The file watcher only fires on changes, so an update that failed (for
+        example because qBittorrent was still starting) would never be retried.
+        """
+        try:
+            with open(self.port_file_path, 'r') as f:
+                port = int(f.read().strip())
+        except (OSError, ValueError):
+            return  # missing, empty or half-written: the next pass looks again
+
+        if port != current_port:
+            logger.info(f"qBittorrent listens on {current_port}, port file says {port}. Updating...")
+            if self.qb_api.set_port(port):
+                self.last_port = port
+
 
 def setup_logging(log_level: str = "INFO"):
     """Setup logging configuration with loguru."""
@@ -264,6 +281,7 @@ def main():
                     logger.error("Failed to reconnect to qBittorrent")
             else:
                 logger.debug(f"Current qBittorrent listening port: {prefs.get('listen_port', 'unknown')}")
+                port_handler.reconcile(prefs.get("listen_port"))
                 
     except KeyboardInterrupt:
         logger.info("Received interrupt signal. Shutting down...")
