@@ -256,15 +256,19 @@ class DhtRecovery:
             return
 
         logger.warning(f"DHT has had no nodes for {int(now - self.stuck_since)}s, bootstrapping it again")
-        bootstrap = prefs.get("dht_bootstrap_nodes")
-        if bootstrap:
+        bootstrap = prefs.get("dht_bootstrap_nodes") or ""
+        if bootstrap != bootstrap.swapcase():
             # libtorrent only looks the names up again when the setting changes,
             # and it remembers failed lookups by exact name. DNS ignores case,
             # so swapping it gives the same servers under names not yet tried.
             self.qb_api.set_preferences({"dht_bootstrap_nodes": bootstrap.swapcase()})
-        elif self.qb_api.set_preferences({"dht": False}):
-            # Older qBittorrent has no such setting. Off and on recovers from a
-            # port change, but not from a failed lookup.
+        else:
+            # Older qBittorrent has no such setting, and a list of bare IPs has
+            # no case. Off and on recovers from a port change, but not from a
+            # failed lookup. Turn it on even if "off" seems to have failed: the
+            # request may have been applied and only its answer lost.
+            self.must_enable = True
+            self.qb_api.set_preferences({"dht": False})
             time.sleep(3)  # let qBittorrent apply "off" before "on"
             self._enable()
         self.stuck_since = now
