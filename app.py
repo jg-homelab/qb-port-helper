@@ -102,6 +102,34 @@ class QBittorrentAPI:
             logger.error(f"Error setting port: {e}")
             return False
 
+    def set_preferences(self, preferences: dict) -> bool:
+        """Set arbitrary qBittorrent preferences."""
+        if not self.logged_in and not self.login():
+            return False
+        try:
+            response = self.session.post(
+                f"{self.host}/api/v2/app/setPreferences",
+                data={"json": json.dumps(preferences)},
+                timeout=10
+            )
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Error setting {preferences}: {e}")
+            return False
+        if response.status_code != 200:
+            logger.error(f"Failed to set {preferences}: {response.status_code}")
+            return False
+        return True
+
+    def get_dht_nodes(self) -> Optional[int]:
+        """Number of DHT nodes qBittorrent knows, or None if it can't be read."""
+        try:
+            response = self.session.get(f"{self.host}/api/v2/transfer/info", timeout=10)
+            if response.status_code != 200:
+                return None
+            return int(response.json()["dht_nodes"])
+        except (requests.exceptions.RequestException, KeyError, TypeError, ValueError):
+            return None
+
 
 class PortFileHandler(FileSystemEventHandler):
     """Handle port file changes."""
@@ -178,6 +206,83 @@ class PortFileHandler(FileSystemEventHandler):
                 self.last_port = port
 
 
+class DhtRecovery:
+    """Bootstrap qBittorrent's DHT again when it is stuck at zero nodes.
+
+    Two things leave it there: changing the listening port drops the nodes and
+    does not look for new ones, and a bootstrap name lookup that failed (VPN
+    still down) is not tried again.
+    """
+
+    MAX_WAIT = 3600
+
+    def __init__(self, qb_api: QBittorrentAPI, port_file_path: str, after: int):
+        self.qb_api = qb_api
+        self.port_file_path = port_file_path
+        self.after = after
+        self.wait = after
+        self.stuck_since = None
+        self.must_enable = False
+
+    def _enable(self):
+        # Until this succeeds DHT is off because of us, so it is retried.
+        self.must_enable = not self.qb_api.set_preferences({"dht": True})
+
+    def check(self, prefs: dict, now: float):
+        if self.must_enable:
+            self._enable()
+            return
+        # A forwarded port is the sign that the VPN is up. Without one, or with
+        # DHT switched off by the user, there is nothing to recover.
+        try:
+            with open(self.port_file_path, 'r') as f:
+                vpn_up = bool(f.read().strip())
+        except OSError:
+            vpn_up = False
+        if not vpn_up or not prefs.get("dht"):
+            self.stuck_since = None
+            return
+
+        nodes = self.qb_api.get_dht_nodes()
+        if nodes is None:
+            return
+        if nodes > 0:
+            self.stuck_since = None
+            self.wait = self.after
+            return
+        if self.stuck_since is None:
+            self.stuck_since = now
+        if now - self.stuck_since < self.wait:
+            return
+
+        logger.warning(f"DHT has had no nodes for {int(now - self.stuck_since)}s, bootstrapping it again")
+        bootstrap = prefs.get("dht_bootstrap_nodes") or ""
+        if bootstrap != bootstrap.swapcase():
+            # libtorrent only looks the names up again when the setting changes,
+            # and it remembers failed lookups by exact name. DNS ignores case,
+            # so swapping it gives the same servers under names not yet tried.
+            self.qb_api.set_preferences({"dht_bootstrap_nodes": bootstrap.swapcase()})
+        else:
+            # Older qBittorrent has no such setting, and a list of bare IPs has
+            # no case. Off and on recovers from a port change, but not from a
+            # failed lookup. Turn it on even if "off" seems to have failed: the
+            # request may have been applied and only its answer lost.
+            self.must_enable = True
+            self.qb_api.set_preferences({"dht": False})
+            time.sleep(3)  # let qBittorrent apply "off" before "on"
+            self._enable()
+        self.stuck_since = now
+        self.wait = min(self.wait * 2, max(self.after, self.MAX_WAIT))
+
+
+def bind_interface(qb_api: QBittorrentAPI, prefs: dict, interface: str):
+    """Keep qBittorrent bound to one network interface."""
+    current = prefs.get("current_network_interface")
+    if interface and current != interface:
+        logger.info(f"qBittorrent is bound to {current or 'any interface'}, binding it to {interface}")
+        qb_api.set_preferences({"current_network_interface": interface})
+
+
 def setup_logging(log_level: str = "INFO"):
     """Setup logging configuration with loguru."""
     logger.remove()  # Remove default handler
@@ -207,6 +312,8 @@ def main():
     PORT_FILE = os.getenv("PORT_FILE", "/app/port.dat")
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
     CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "10"))
+    NETWORK_INTERFACE = os.getenv("NETWORK_INTERFACE", "").strip()
+    DHT_RECOVERY_SECONDS = int(os.getenv("DHT_RECOVERY_SECONDS", "0"))
     
     setup_logging(log_level=LOG_LEVEL)
     
@@ -225,6 +332,12 @@ def main():
     
     # Create port file handler
     port_handler = PortFileHandler(PORT_FILE, qb_api)
+    dht_recovery = DhtRecovery(qb_api, PORT_FILE, DHT_RECOVERY_SECONDS) if DHT_RECOVERY_SECONDS > 0 else None
+
+    if NETWORK_INTERFACE:
+        prefs = qb_api.get_preferences()
+        if prefs:
+            bind_interface(qb_api, prefs, NETWORK_INTERFACE)
     
     # Do initial port check and update if file exists
     if os.path.exists(PORT_FILE):
@@ -281,7 +394,10 @@ def main():
                     logger.error("Failed to reconnect to qBittorrent")
             else:
                 logger.debug(f"Current qBittorrent listening port: {prefs.get('listen_port', 'unknown')}")
+                bind_interface(qb_api, prefs, NETWORK_INTERFACE)
                 port_handler.reconcile(prefs.get("listen_port"))
+                if dht_recovery:
+                    dht_recovery.check(prefs, time.monotonic())
                 
     except KeyboardInterrupt:
         logger.info("Received interrupt signal. Shutting down...")
