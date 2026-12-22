@@ -131,6 +131,38 @@ class QBittorrentAPI:
             return None
 
 
+    def reannounce_public(self) -> Optional[int]:
+        """Announce every active torrent that is not private.
+
+        Returns how many, or None if qBittorrent could not be asked. Private
+        torrents don't use DHT, so its recovery is no reason to announce them.
+        qBittorrent 4 doesn't say which are private, so there it does nothing.
+        """
+        idle = ("stopped", "paused", "queued", "checking", "error", "missingFiles", "moving")
+        try:
+            response = self.session.get(f"{self.host}/api/v2/torrents/info", timeout=10)
+            if response.status_code != 200:
+                logger.error(f"Failed to list torrents: {response.status_code}")
+                return None
+            hashes = [
+                t["hash"] for t in response.json()
+                if "private" in t and not t["private"] and not t.get("state", "").startswith(idle)
+            ]
+            if hashes:
+                response = self.session.post(
+                    f"{self.host}/api/v2/torrents/reannounce",
+                    data={"hashes": "|".join(hashes)},
+                    timeout=10
+                )
+                if response.status_code != 200:
+                    logger.error(f"Failed to reannounce torrents: {response.status_code}")
+                    return None
+            return len(hashes)
+        except (requests.exceptions.RequestException, KeyError, ValueError) as e:
+            logger.error(f"Error reannouncing torrents: {e}")
+            return None
+
+
 class PortFileHandler(FileSystemEventHandler):
     """Handle port file changes."""
     
@@ -215,6 +247,9 @@ class DhtRecovery:
     """
 
     MAX_WAIT = 3600
+    # Announce once DHT is well connected, or after this long with fewer nodes.
+    ENOUGH_NODES = 50
+    SETTLE_SECONDS = 60
 
     def __init__(self, qb_api: QBittorrentAPI, port_file_path: str, after: int):
         self.qb_api = qb_api
@@ -223,6 +258,8 @@ class DhtRecovery:
         self.wait = after
         self.stuck_since = None
         self.must_enable = False
+        self.recovering = False
+        self.back_since = None
 
     def _enable(self):
         # Until this succeeds DHT is off because of us, so it is retried.
@@ -249,13 +286,25 @@ class DhtRecovery:
         if nodes > 0:
             self.stuck_since = None
             self.wait = self.after
+            if self.back_since is None:
+                self.back_since = now
+            settled = nodes >= self.ENOUGH_NODES or now - self.back_since >= self.SETTLE_SECONDS
+            if self.recovering and settled:
+                # Torrents announced while DHT was empty found few peers and
+                # would wait for their next interval.
+                count = self.qb_api.reannounce_public()
+                if count is not None:
+                    self.recovering = False
+                    logger.info(f"DHT is back with {nodes} nodes, reannounced {count} torrents")
             return
+        self.back_since = None
         if self.stuck_since is None:
             self.stuck_since = now
         if now - self.stuck_since < self.wait:
             return
 
         logger.warning(f"DHT has had no nodes for {int(now - self.stuck_since)}s, bootstrapping it again")
+        self.recovering = True
         bootstrap = prefs.get("dht_bootstrap_nodes") or ""
         if bootstrap != bootstrap.swapcase():
             # libtorrent only looks the names up again when the setting changes,
